@@ -1611,11 +1611,14 @@ void *dispatcher_thread(void *arg)
          * legitimately differ between capture and replay:
          *   mmap(9)/munmap(11) — address will always differ
          *   open(2)/openat(257) — fd number will always differ
+         *   fault readahead(1026) — captured ret is the faulting file
+         *                           offset (join key), not a return value
          */
         int is_mismatch = 0;
         if (ctx->verify &&
             op.syscall_nr != 9  && op.syscall_nr != 11 &&
             op.syscall_nr != 2  && op.syscall_nr != 257 &&
+            op.syscall_nr != 1026 &&
 	    op.ret != -1) { /* if captured ret is  -1 then it means entry only probe so cant consider that mismatch*/
 
             if (actual_ret != (long)op.ret) {
@@ -1677,7 +1680,7 @@ struct cold_file_set {
 static int cold_file_set_add(struct cold_file_set *s, const char *path)
 {
 	for (size_t i = 0; i < s->count; i++)
-		if (strcmp(s->paths[i], path) == 0)
+		if (strcmp(s->paths[i], path) == 0) /* if there is already existing then return*/
 			return 0;
 	if (s->count == s->cap) {
 		size_t cap = s->cap ? s->cap * 2 : 64;
@@ -1702,17 +1705,18 @@ static void cold_file_set_free(struct cold_file_set *s)
 	memset(s, 0, sizeof(*s));
 }
 
-/* Only paths the replay itself resolves without an fd_map: absolute,
- * or relative to the cwd.  Pseudo-filesystems have no page cache. */
-static bool cold_cache_candidate(const syscall_opt *opt)
+/* Files to evict. By default only readahead targets: With all_opened, 
+ * also every opened file.
+ * Only absolute paths or paths relative to the cwd qualify here. */
+static bool cold_cache_candidate(const syscall_opt *opt, bool all_opened)
 {
 	if (opt->filename[0] == '\0')
 		return false;
 	if (opt->syscall_nr == 257 && opt->filename[0] != '/' &&
 	    opt->fd != AT_FDCWD)
 		return false;
-	if (opt->syscall_nr != 2 && opt->syscall_nr != 257 &&
-	    opt->syscall_nr != 1026)
+    if (opt->syscall_nr != 1026 &&
+        !(all_opened && (opt->syscall_nr == 2 || opt->syscall_nr == 257)))
 		return false;
 	return strncmp(opt->filename, "/proc/", 6) != 0 &&
 	       strncmp(opt->filename, "/sys/", 5) != 0 &&
@@ -1722,7 +1726,8 @@ static bool cold_cache_candidate(const syscall_opt *opt)
 /* Collect candidate files with the same brace-balanced object framing
  * the main replay loop uses.  Returns the number of readahead records
  * seen, or -1 on allocation failure. */
-static long cold_cache_scan(FILE *fp, struct cold_file_set *files)
+static long cold_cache_scan(FILE *fp, struct cold_file_set *files,
+                            bool all_opened)
 {
 	char line[LINE_BUF];
 	char *buf = calloc(1, JSON_BUFFER_SIZE);
@@ -1784,7 +1789,7 @@ static long cold_cache_scan(FILE *fp, struct cold_file_set *files)
 		if (ok) {
 			if (opt->syscall_nr == 1026)
 				readaheads++;
-			if (cold_cache_candidate(opt) &&
+            if (cold_cache_candidate(opt, all_opened) &&
 			    cold_file_set_add(files, opt->filename) < 0) {
 				readaheads = -1;
 				break;
@@ -1829,8 +1834,11 @@ static long long resident_pages(int fd, off_t size)
 	return resident;
 }
 
+#define EVICT_SKIPPED     (-1)  /* file could not be opened or evicted   */
+#define EVICT_UNVERIFIED  (-2)  /* evicted, but residency check failed   */
+
 /* Flush and evict one file.  Returns pages still resident (0 = cold),
- * or -1 if the file could not be processed. */
+ * EVICT_SKIPPED, or EVICT_UNVERIFIED. */
 static long long evict_file(const char *path)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -1851,7 +1859,7 @@ static long long evict_file(const char *path)
 		return 0;
 	}
 
-	long long left = -1;
+    long long left = EVICT_SKIPPED;
 	for (int attempt = 0; attempt < COLD_CACHE_RETRIES; attempt++) {
 		/* dirty pages first, POSIX_FADV_DONTNEED- attempts to free cached pages */
 		if (fsync(fd) < 0 && errno != EINVAL)
@@ -1864,7 +1872,14 @@ static long long evict_file(const char *path)
 			break;
 		}
 		left = resident_pages(fd, st.st_size);
-		if (left <= 0)
+        if (left < 0) {
+            /* DONTNEED was issued; only the check failed */
+            fprintf(stderr, "[cold-cache] mincore '%s': %s\n",
+                    path, strerror(errno));
+            left = EVICT_UNVERIFIED;
+            break;
+        }
+        if (left == 0)
 			break;
 	}
 	close(fd);
@@ -1875,12 +1890,14 @@ static long long evict_file(const char *path)
 static int cold_cache_evict(const struct cold_file_set *files)
 {
 	long page_kib = sysconf(_SC_PAGESIZE) / 1024;
-	size_t evicted = 0, skipped = 0;
+    size_t evicted = 0, skipped = 0, unverified = 0;
 	int warm = 0;
 
 	for (size_t i = 0; i < files->count; i++) {
 		long long left = evict_file(files->paths[i]);
-		if (left < 0) {
+        if (left == EVICT_UNVERIFIED) {
+            unverified++;
+        } else if (left < 0) {
 			skipped++;
 		} else if (left == 0) {
 			evicted++;
@@ -1893,8 +1910,9 @@ static int cold_cache_evict(const struct cold_file_set *files)
 		}
 	}
 	fprintf(stderr,
-	        "[cold-cache] files=%zu cold=%zu warm=%d skipped=%zu\n",
-	        files->count, evicted, warm, skipped);
+            "[cold-cache] files=%zu cold=%zu warm=%d unverified=%zu "
+            "skipped=%zu\n",
+            files->count, evicted, warm, unverified, skipped);
 	return warm;
 }
 
@@ -1907,6 +1925,7 @@ int main(int argc, char *argv[])
 	int paced = 0;
 	int serial = 0;   /* default: thread-aware (one worker per captured pid) */
 	int cold_cache = -1;   /* -1: auto, on when the trace has readahead */
+    bool cold_all = false; /* also evict every file the trace opens     */
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--paced") == 0) {
@@ -1917,6 +1936,9 @@ int main(int argc, char *argv[])
 			serial = 0;          /* explicit; this is the default     */
 		} else if (strcmp(argv[i], "--cold-cache") == 0) {
 			cold_cache = 1;
+        } else if (strcmp(argv[i], "--cold-cache=all") == 0) {
+            cold_cache = 1;
+            cold_all = true;
 		} else if (strcmp(argv[i], "--no-cold-cache") == 0) {
 			cold_cache = 0;
 		} else if (argv[i][0] != '-') {
@@ -1933,7 +1955,8 @@ int main(int argc, char *argv[])
 	printf("[main] Starting syscall replayer -file=%s paced=%s mode=%s cold-cache=%s\n",
 	       json_file, paced ? "yes" : "no",
 	       serial ? "serial(legacy)" : "per-process(thread-aware)",
-	       cold_cache < 0 ? "auto" : cold_cache ? "yes" : "no");
+           cold_cache < 0 ? "auto" : !cold_cache ? "no" :
+           cold_all ? "all" : "yes");
 
 	char line[LINE_BUF];
 	char *json_buffer = calloc(1, JSON_BUFFER_SIZE);
@@ -1968,14 +1991,16 @@ int main(int argc, char *argv[])
 
 	if (cold_cache != 0) {
 		struct cold_file_set files = {0};
-		long readaheads = cold_cache_scan(fp, &files);
+        long readaheads = cold_cache_scan(fp, &files, cold_all);
 
 		if (readaheads < 0) {
 			fprintf(stderr, "[cold-cache] scan failed: out of memory\n");
 		} else if (cold_cache == 1 || readaheads > 0) {
 			fprintf(stderr,
-			        "[cold-cache] %ld readahead records, evicting %zu files\n",
-			        readaheads, files.count);
+                    "[cold-cache] %ld readahead records, evicting %zu %s\n",
+                    readaheads, files.count,
+                    cold_all ? "opened and readahead files"
+                             : "readahead target files");
 			if (cold_cache_evict(&files) > 0)
 				fprintf(stderr,
 				        "[cold-cache] warning: replayed readahead will "

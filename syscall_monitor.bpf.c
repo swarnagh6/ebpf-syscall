@@ -893,7 +893,53 @@ int BPF_PROG(trace_handle_mm_fault_exit,
  *
  * Both run in the faulting task's context when driven synchronously by
  * a fault, so the pid_tgid lookup into fault_ctx_map works directly.
+ *
+ * Every record names the file being read (dentry basename) so a replay
+ * can target it. Most fault readahead is asynchronous readahead started
+ * by a *minor* fault, which emits no EVENT_NR_PAGE_FAULT_MAJOR record to
+ * borrow the name from.
  * ==================================================================== */
+
+/* Basename of `file` in the per-CPU scratch buffer, or NULL. */
+static __always_inline char *fault_ra_filename(struct file *file)
+{
+    struct fault_strbuf *sb = fault_strbuf_get();
+    if (!sb)
+        return NULL;
+    __builtin_memset(sb->buf, 0, sizeof(sb->buf));
+    if (file)
+        fault_read_filename(file, sb->buf, sizeof(sb->buf));
+    return sb->buf;
+}
+
+/* One readahead run inside a fault. A window that meets an already
+ * cached page is split and ->readahead() is called once per run, so log
+ * each run. ra_pages keeps the first run's count: the major-fault
+ * record reports it, and older traces join the two on it. */
+static __always_inline void fault_log_readahead(struct fault_ctx *fc,
+                                                struct readahead_control *rac)
+{
+    u32 nr_pages = BPF_CORE_READ(rac, _nr_pages); /* pages this run reads */
+    u64 index    = BPF_CORE_READ(rac, _index);    /* first page of the run */
+    char *fname  = fault_ra_filename(BPF_CORE_READ(rac, file));
+
+    if (!fc->l2_logged) {
+        fc->ra_pages = nr_pages;
+        fc->l2_logged = 1;
+    }
+
+    update_stats(EVENT_NR_FAULT_READAHEAD, nr_pages * PAGE_SIZE);
+
+    log_event(EVENT_NR_FAULT_READAHEAD,
+              -1,
+              (long)(nr_pages * PAGE_SIZE),
+              index << PAGE_SHIFT,
+              fname ? fname : "",
+              (int)nr_pages,
+              "",
+              (long)fc->file_offset,     /* join key back to L1 */
+              0);
+}
 
 /* ── ext4 ─────────────────────────────────────────────────────────── */
 
@@ -905,26 +951,7 @@ int BPF_PROG(trace_ext4_readahead, struct readahead_control *rac)
     if (!fc || !fc->in_fault)
         return 0;                 /* readahead outside a tracked fault */
 
-    if (fc->l2_logged)
-        return 0;
-    u32 nr_pages = BPF_CORE_READ(rac, _nr_pages); /* number of pages read ahead done */
-    u64 index    = BPF_CORE_READ(rac, _index); /* page index of the first page that is present in the readahead window. */
-
-    fc->ra_pages = nr_pages;
-    fc->l2_logged = 1;
-
-    update_stats(EVENT_NR_FAULT_READAHEAD, nr_pages * PAGE_SIZE);
-
-    log_event(EVENT_NR_FAULT_READAHEAD,
-              -1,
-              (long)(nr_pages * PAGE_SIZE),
-              index << PAGE_SHIFT,
-              "",
-              (int)nr_pages,
-              "",
-              (long)fc->file_offset,
-              0);
-
+    fault_log_readahead(fc, rac);
     return 0;
 }
 
@@ -935,21 +962,19 @@ int BPF_PROG(trace_ext4_read_folio, struct file *file, struct folio *folio)
     struct fault_ctx *fc = bpf_map_lookup_elem(&fault_ctx_map, &pid_tgid);
     if (!fc || !fc->in_fault)
         return 0;
-    if (fc->l2_logged)
-        return 0;
-    /* ext4_readahead already accounted this fault's fetch; both
-     * callbacks can fire within one fault and would double-count */
-    if (fc->ra_pages != 0)
-        return 0;
-
+    
     __u32 nr_pages = folio_nr_pages_safe(folio);
     __u32 bytes    = nr_pages * PAGE_SIZE_BPF;
 
     /* folio->index is the page offset of this folio within the file */
     __u64 index = BPF_CORE_READ(folio, index);
-
-    fc->ra_pages = nr_pages;
-    fc->l2_logged = 1;
+    char *fname = fault_ra_filename(file);
+    
+    /* keep the first L2 count for the major fault record */
+    if ((!fc->l2_logged)) {
+        fc->ra_pages = nr_pages;
+        fc->l2_logged = 1;
+    }
 
     update_stats(EVENT_NR_FAULT_READAHEAD, bytes);
 
@@ -959,7 +984,7 @@ int BPF_PROG(trace_ext4_read_folio, struct file *file, struct folio *folio)
               -1,
               (long)bytes,              /* bytes this fault fetched  */
               index << PAGE_SHIFT,      /* file byte offset of folio */
-              "",
+              fname ? fname : "",       /* file being read           */
               (int)nr_pages,            /* pages, for symmetry       */
               "",
               (long)fc->file_offset,    /* join key back to L1       */
@@ -982,15 +1007,7 @@ int BPF_PROG(trace_xfs_readahead, struct readahead_control *rac)
     if (!fc || !fc->in_fault)
         return 0;
 
-    u32 nr_pages = BPF_CORE_READ(rac, _nr_pages);
-    u64 index    = BPF_CORE_READ(rac, _index);
-    fc->ra_pages = nr_pages;
-
-    update_stats(EVENT_NR_FAULT_READAHEAD, nr_pages * PAGE_SIZE);
-    log_event(EVENT_NR_FAULT_READAHEAD, -1,
-              (long)(nr_pages * PAGE_SIZE),
-              index << PAGE_SHIFT, "", (int)nr_pages, "",
-              (long)fc->file_offset, 0); /*offset here is logged into fault_ctx during handle_mm_fault probe */
+    fault_log_readahead(fc, rac);
     return 0;
 }
 
